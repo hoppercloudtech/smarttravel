@@ -203,6 +203,8 @@ model Place {
   videoLastAttemptAt  DateTime? // last attempt of any kind: success, miss or failure
   videoLockedUntil    DateTime? // processing lock, so two workers never search the same place
   videos            PlaceVideo[]
+  videoLinks           PlaceVideoLink[]
+  videoDiscoveryStates VideoDiscoveryState[]
 
   createdById String?
   createdBy   AdminUser? @relation("PlaceCreatedBy", fields: [createdById], references: [id])
@@ -908,4 +910,255 @@ model SeoExperiment {
   verdict String? @db.Text
 
   @@map("seo_experiments")
+}
+// ============================================================================
+// HorizonSpot Video Library (multi-platform)
+// ============================================================================
+enum VideoPlatform { TIKTOK INSTAGRAM YOUTUBE }
+enum VideoFormat { SHORT LONG }
+enum DiscoveryProvider { SHORTSINTEL YOUTUBE_DATA_API }
+enum LibraryVideoStatus { ACTIVE UNAVAILABLE HIDDEN REMOVED }
+enum VideoVerificationStatus { UNVERIFIED VERIFIED FAILED }
+enum DiscoveryRunStatus { PENDING RUNNING COMPLETED STOPPED FAILED PARTIALLY_COMPLETED }
+enum VideoEventType {
+  VIDEO_IMPRESSION VIDEO_PLAY VIDEO_PAUSE VIDEO_COMPLETION WATCH_DURATION VIDEO_REPLAY
+  VIDEO_LIKE VIDEO_SAVE VIDEO_SHARE PLACE_PROFILE_CLICK EXPLORE_PLACE_CLICK
+}
+enum ReactionKind { LIKE SAVE }
+
+model LibraryVideo {
+  id                 String                  @id @default(cuid())
+  platform           VideoPlatform
+  externalId         String
+  format             VideoFormat
+  sourceUrl          String
+  embedUrl           String?
+  title              String
+  description        String?                 @db.Text
+  thumbnailUrl       String?
+  durationSeconds    Float?
+  publishedAt        DateTime?
+  discoveredAt       DateTime                @default(now())
+  discoveryProvider  DiscoveryProvider
+  creatorHandle      String? // attribution only, never a profile
+  creatorName        String?
+  language           String?
+  keywords           String[]
+  events    VideoEvent[]
+  viewers   ViewerVideoState[]
+  reactions ViewerReaction[]
+  qualityScore       Float                   @default(0)
+  status             LibraryVideoStatus      @default(ACTIVE)
+  verificationStatus VideoVerificationStatus @default(UNVERIFIED)
+  lastCheckedAt      DateTime?
+  engagement         Json?
+  metadata           Json?
+  createdAt          DateTime                @default(now())
+  updatedAt          DateTime                @updatedAt
+
+  places PlaceVideoLink[]
+  stat   VideoStat?
+
+  @@unique([platform, externalId])
+  @@index([status, qualityScore])
+  @@index([status, discoveredAt])
+  @@index([platform, format])
+  @@index([verificationStatus, lastCheckedAt])
+  @@map("library_videos")
+}
+
+model PlaceVideoLink {
+  id             String       @id @default(cuid())
+  placeId        String
+  place          Place        @relation(fields: [placeId], references: [id], onDelete: Cascade)
+  videoId        String
+  video          LibraryVideo @relation(fields: [videoId], references: [id], onDelete: Cascade)
+  relevanceScore Float        @default(0)
+  createdAt      DateTime     @default(now())
+
+  @@unique([placeId, videoId])
+  @@index([placeId])
+  @@index([videoId])
+  @@map("place_video_links")
+}
+
+// Per (place, platform) queue state. Reuses the existing VideoDiscoveryStatus enum.
+model VideoDiscoveryState {
+  id             String               @id @default(cuid())
+  placeId        String
+  place          Place                @relation(fields: [placeId], references: [id], onDelete: Cascade)
+  platform       VideoPlatform
+  status         VideoDiscoveryStatus @default(PENDING)
+  attempts       Int                  @default(0)
+  failCount      Int                  @default(0)
+  nextSearchAt   DateTime?
+  lastSearchedAt DateTime?
+  lastAttemptAt  DateTime?
+  lockedUntil    DateTime?
+
+  @@unique([placeId, platform])
+  @@index([platform, status, nextSearchAt])
+  @@map("video_discovery_states")
+}
+
+model VideoDiscoveryRun {
+  id                 String             @id @default(cuid())
+  name               String
+  mode               String
+  platforms          String[]
+  status             DiscoveryRunStatus @default(RUNNING)
+  totalQueued        Int                @default(0)
+  processed          Int                @default(0)
+  placesFound        Int                @default(0)
+  videosDiscovered   Int                @default(0)
+  videosAdded        Int                @default(0)
+  duplicatesSkipped  Int                @default(0)
+  unavailableCount   Int                @default(0)
+  failedCount        Int                @default(0)
+  shortsIntelCredits Int                @default(0)
+  youtubeUnits       Int                @default(0)
+  stopReason         String?
+  errorSummary       Json?
+  initiatedBy        String?
+  startedAt          DateTime           @default(now())
+  heartbeatAt        DateTime           @default(now())
+  finishedAt         DateTime?
+
+  items VideoDiscoveryRunItem[]
+
+  @@index([status, startedAt])
+  @@map("video_discovery_runs")
+}
+
+model VideoDiscoveryRunItem {
+  id        String            @id @default(cuid())
+  runId     String
+  run       VideoDiscoveryRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  placeId   String
+  placeName String
+  platform  VideoPlatform
+  outcome   String // FOUND | NO_NEW | NONE_FOUND | FAILED
+  discovered Int              @default(0)
+  added     Int               @default(0)
+  credits   Int               @default(0)
+  message   String?
+  createdAt DateTime          @default(now())
+
+  @@index([runId, createdAt])
+  @@map("video_discovery_run_items")
+}
+
+// One row per platform currently locked by a running job. Primary key = DB-enforced mutual exclusion.
+model VideoDiscoveryLock {
+  platform    VideoPlatform @id
+  runId       String
+  heartbeatAt DateTime      @default(now())
+
+  @@map("video_discovery_locks")
+}
+
+model ProviderUsageDay {
+  provider DiscoveryProvider
+  day      String // UTC YYYY-MM-DD
+  units    Int               @default(0) // ShortsIntel credits or YouTube quota units
+  calls    Int               @default(0)
+  failures Int               @default(0)
+
+  @@id([provider, day])
+  @@map("provider_usage_days")
+}
+
+model VideoDiscoverySettings {
+  id                      String   @id @default("default")
+  targetPerPlatform       Int      @default(3)
+  enabledPlatforms        String[] @default(["TIKTOK", "INSTAGRAM", "YOUTUBE"])
+  shortsIntelEnabled      Boolean  @default(true)
+  shortsIntelDailyCredits Int      @default(300)
+  youtubeFallbackEnabled  Boolean  @default(true)
+  minRelevance            Float    @default(2)
+  firstMissRetryDays      Int      @default(7)
+  noneFoundRetryDays      Int      @default(30)
+  topupRetryDays          Int      @default(30)
+  missesBeforeNoneFound   Int      @default(2)
+  verifyBatchSize         Int      @default(20)
+  verifyEveryDays         Int      @default(30)
+  feedWeights             Json?
+  updatedAt               DateTime @updatedAt
+
+  @@map("video_discovery_settings")
+}
+
+model VideoEvent {
+  id            String         @id @default(cuid())
+  viewerKey     String
+  videoId       String
+  video         LibraryVideo   @relation(fields: [videoId], references: [id], onDelete: Cascade)
+  type          VideoEventType
+  durationMs    Int?
+  clientEventId String?
+  createdAt     DateTime       @default(now())
+
+  @@unique([viewerKey, clientEventId])
+  @@index([videoId, type, createdAt])
+  @@index([createdAt])
+  @@map("video_events")
+}
+
+model VideoStat {
+  videoId      String       @id
+  video        LibraryVideo @relation(fields: [videoId], references: [id], onDelete: Cascade)
+  impressions  Int          @default(0)
+  plays        Int          @default(0)
+  completions  Int          @default(0)
+  watchSeconds Int          @default(0)
+  likes        Int          @default(0)
+  saves        Int          @default(0)
+  shares       Int          @default(0)
+  placeClicks  Int          @default(0)
+  updatedAt    DateTime     @updatedAt
+
+  @@map("video_stats")
+}
+
+model ViewerVideoState {
+  id          String       @id @default(cuid())
+  viewerKey   String
+  videoId     String
+  video       LibraryVideo @relation(fields: [videoId], references: [id], onDelete: Cascade)
+  impressions Int          @default(0)
+  plays       Int          @default(0)
+  completions Int          @default(0)
+  lastSeenAt  DateTime     @default(now())
+
+  @@unique([viewerKey, videoId])
+  @@index([viewerKey, lastSeenAt])
+  @@index([lastSeenAt])
+  @@map("viewer_video_states")
+}
+
+model ViewerAffinity {
+  id        String   @id @default(cuid())
+  viewerKey String
+  dimension String // CATEGORY | COUNTRY | PLATFORM | PREF
+  key       String
+  score     Float    @default(0)
+  updatedAt DateTime @updatedAt
+
+  @@unique([viewerKey, dimension, key])
+  @@index([viewerKey])
+  @@index([updatedAt])
+  @@map("viewer_affinities")
+}
+
+model ViewerReaction {
+  id        String       @id @default(cuid())
+  viewerKey String
+  videoId   String
+  video     LibraryVideo @relation(fields: [videoId], references: [id], onDelete: Cascade)
+  kind      ReactionKind
+  createdAt DateTime     @default(now())
+
+  @@unique([viewerKey, videoId, kind])
+  @@index([viewerKey, kind, createdAt])
+  @@map("viewer_reactions")
 }

@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { Compass } from "lucide-react";
 import { SearchBar } from "@/components/site/search-bar";
 
 const CATEGORY_LINKS = [
@@ -24,8 +25,16 @@ export function SiteHeader() {
           ))}
         </nav>
 
-        <div className="flex-1 max-w-sm hidden sm:block">
-          <SearchBar compact />
+        <div className="flex flex-1 items-center justify-end gap-3">
+          <Link
+            href="/explore"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-gold/50 bg-gold/10 px-3 py-1.5 text-sm text-gold-soft transition-colors hover:bg-gold/20"
+          >
+            <Compass className="h-4 w-4" /> Discover
+          </Link>
+          <div className="hidden w-full max-w-sm sm:block">
+            <SearchBar compact />
+          </div>
         </div>
       </div>
     </header>

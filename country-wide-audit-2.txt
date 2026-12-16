@@ -1,0 +1,1411 @@
+﻿=== BUNDLE 2 2026-11-28T05:13:33 ===
+
+
+=================== FILE: lib\ai.ts ===================
+
+import { GoogleGenAI } from "@google/genai";
+import { prisma } from "@/lib/prisma";
+import type { Place } from "@prisma/client";
+
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY!,
+});
+
+const MODEL = process.env.AI_MODEL || "gemini-2.0-flash-001";
+
+// Approximate pricing (adjust if Google's pricing changes)
+const PRICE_PER_1K_INPUT = 0.00015;
+const PRICE_PER_1K_OUTPUT = 0.0006;
+
+export type GeneratedSummary = {
+  content: string;
+  faq: { question: string; answer: string }[];
+  promptTokens: number;
+  outputTokens: number;
+  estCostUsd: number;
+};
+
+export async function generatePlaceSummary(
+  place: Place & {
+    country: { name: string };
+    city: { name: string } | null;
+  }
+): Promise<GeneratedSummary> {
+  const facts = {
+    name: place.name,
+    category: place.category,
+    country: place.country.name,
+    city: place.city?.name ?? null,
+    district: place.district,
+    address: place.address,
+    amenities: place.amenities,
+    roomTypes: place.roomTypes,
+    sourceDescription: place.description,
+  };
+
+  const prompt = `
+You are a travel content writer for SmartTravel, an East African travel discovery platform.
+
+Write ONLY from the structured facts provided.
+
+Rules:
+- Never invent amenities, prices, ratings, reviews, awards or claims.
+- Do not use markdown.
+- Return ONLY valid JSON.
+
+Required format:
+
+{
+  "summary": "2-4 original paragraphs",
+  "faq": [
+    {
+      "question": "...",
+      "answer": "..."
+    }
+  ]
+}
+
+Generate between 3 and 5 FAQs.
+
+Facts:
+
+${JSON.stringify(facts, null, 2)}
+`;
+
+  const response = await ai.models.generateContent({
+    model: MODEL,
+    contents: prompt,
+    config: {
+      responseMimeType: "application/json",
+    },
+  });
+
+  const raw = response.text ?? "{}";
+
+  let parsed: {
+    summary: string;
+    faq: { question: string; answer: string }[];
+  };
+
+  try {
+    const cleaned = raw
+      .replace(/```json/g, "")
+      .replace(/```/g, "")
+      .trim();
+
+    parsed = JSON.parse(cleaned);
+
+  } catch {
+    console.error("Failed to parse Gemini JSON:", raw);
+
+    parsed = {
+      summary: "Unable to generate summary.",
+      faq: [],
+    };
+  }
+
+  const usage = response.usageMetadata;
+
+  const promptTokens = usage?.promptTokenCount ?? 0;
+  const outputTokens = usage?.candidatesTokenCount ?? 0;
+
+  const estCostUsd =
+    (promptTokens / 1000) * PRICE_PER_1K_INPUT +
+    (outputTokens / 1000) * PRICE_PER_1K_OUTPUT;
+
+  return {
+    content: parsed.summary,
+    faq: parsed.faq ?? [],
+    promptTokens,
+    outputTokens,
+    estCostUsd,
+  };
+}
+
+export async function generateAndStoreSummary(
+  placeId: string,
+  triggeredBy: string
+) {
+  const place = await prisma.place.findUniqueOrThrow({
+    where: {
+      id: placeId,
+    },
+    include: {
+      country: true,
+      city: true,
+    },
+  });
+
+  const generated = await generatePlaceSummary(place);
+
+  await prisma.$transaction([
+    prisma.aISummary.updateMany({
+      where: {
+        placeId,
+        isCurrent: true,
+      },
+      data: {
+        isCurrent: false,
+      },
+    }),
+
+    prisma.aISummary.create({
+      data: {
+        placeId,
+        content: generated.content,
+        faqJson: generated.faq,
+        model: MODEL,
+        promptTokens: generated.promptTokens,
+        outputTokens: generated.outputTokens,
+        estCostUsd: generated.estCostUsd,
+        isCurrent: true,
+        triggeredBy,
+      },
+    }),
+
+    prisma.placeFAQ.deleteMany({
+      where: {
+        placeId,
+      },
+    }),
+
+    ...generated.faq.map((faq, index) =>
+      prisma.placeFAQ.create({
+        data: {
+          placeId,
+          question: faq.question,
+          answer: faq.answer,
+          order: index,
+        },
+      })
+    ),
+
+    prisma.place.update({
+      where: {
+        id: placeId,
+      },
+      data: {
+        refreshStatus: "STABLE",
+      },
+    }),
+  ]);
+
+  return generated;
+}
+
+
+=================== FILE: app\(site)\[category]\[slug]\page.tsx ===================
+
+import type { Metadata } from "next";
+import { notFound } from "next/navigation";
+import Link from "next/link";
+import { MapPin, Globe, Phone, Mail, CheckCircle2 } from "lucide-react";
+import { prisma } from "@/lib/prisma";
+import { categoryFromUrlSlug, CATEGORY_CONFIG } from "@/lib/categories";
+import { buildSeoTitle, buildSeoDescription, buildPlaceJsonLd, canonicalPathFor } from "@/lib/seo";
+import { ImageGallery } from "@/components/site/image-gallery";
+import { Breadcrumbs } from "@/components/site/breadcrumbs";
+import { FaqSection } from "@/components/site/faq";
+import { MapEmbed } from "@/components/site/map-embed";
+import { PlaceCard, type PlaceCardData } from "@/components/site/place-card";
+import { Badge } from "@/components/ui/badge";
+import { getRelatedPlaces } from "@/lib/places/relatedPlaces";
+import { RelatedPlacesSection } from "@/components/site/related-places-section";
+import { getIntentTransitions } from "@/lib/discovery/internalLinking";
+import { VideoHero } from "@/components/site/video-hero";
+import { PhotoCarousel } from "@/components/site/photo-carousel";
+// ISR: pages are served statically and refreshed at most every 24h, but the
+// ingestion pipeline and admin edits call revalidatePath() for immediate
+// freshness on create/update â€” see jobs/ingest.ts and the admin place actions.
+// The YouTube cron also revalidates a page as soon as it saves videos for it.
+export const revalidate = 86400;
+export const dynamicParams = true; // allow on-demand generation for places not yet statically built
+
+type Props = { params: { category: string; slug: string } };
+
+async function getPlace(categorySlug: string, slug: string) {
+  const category = categoryFromUrlSlug(categorySlug);
+  if (!category) return null;
+
+  const place = await prisma.place.findFirst({
+    where: { slug, category, status: "PUBLISHED" },
+    include: {
+      country: true,
+      city: true,
+      media: { orderBy: { order: "asc" } },
+      // Saved videos only â€” this page never calls the YouTube API.
+      videos: { orderBy: { order: "asc" } },
+      summaries: { where: { isCurrent: true }, take: 1 },
+      faqs: { orderBy: { order: "asc" } },
+      nearbyFrom: {
+        include: {
+          toPlace: {
+            include: {
+              country: true,
+              city: true,
+              media: { where: { isHero: true }, take: 1 },
+              videos: { orderBy: { order: "asc" }, take: 1 },
+            },
+          },
+        },
+        orderBy: { rank: "asc" },
+        take: 6,
+      },
+    },
+  });
+
+  return place;
+}
+
+export async function generateMetadata({ params }: Props): Promise<Metadata> {
+  const place = await getPlace(params.category, params.slug);
+  if (!place) return {};
+
+  const title = buildSeoTitle(place);
+  const description = buildSeoDescription(place);
+  const canonicalPath = canonicalPathFor(place);
+  const heroImage = place.media[0]?.url ?? place.videos[0]?.thumbnailUrl;
+
+  return {
+    title,
+    description,
+    alternates: { canonical: canonicalPath },
+    openGraph: {
+      title,
+      description,
+      url: canonicalPath,
+      type: "website",
+      images: heroImage ? [{ url: heroImage }] : undefined,
+    },
+    twitter: {
+      card: "summary_large_image",
+      title,
+      description,
+      images: heroImage ? [heroImage] : undefined,
+    },
+  };
+}
+
+export default async function PlacePage({ params }: Props) {
+  const place = await getPlace(params.category, params.slug);
+  if (!place) notFound();
+
+  const config = CATEGORY_CONFIG[place.category];
+  const summary = place.summaries[0]?.content;
+  const jsonLd = buildPlaceJsonLd(place);
+
+  const videos = place.videos.map((v) => ({ videoId: v.videoId, title: v.title, thumbnailUrl: v.thumbnailUrl }));
+  const photos = place.media.map((m) => ({
+    url: m.url,
+    altText: m.altText,
+    license: m.license,
+    sourceUrl: m.sourceUrl,
+  }));
+
+  const nearby: PlaceCardData[] = place.nearbyFrom.map((rel) => ({
+    slug: rel.toPlace.slug,
+    name: rel.toPlace.name,
+    category: rel.toPlace.category,
+    cityName: rel.toPlace.city?.name,
+    countryName: rel.toPlace.country.name,
+    heroImageUrl: rel.toPlace.media[0]?.url,
+    videoThumbnailUrl: rel.toPlace.videos[0]?.thumbnailUrl,
+  }));
+
+  const relatedPlaces = await getRelatedPlaces({
+    id: place.id,
+    category: place.category,
+    countryId: place.countryId,
+    cityId: place.cityId,
+    district: place.district,
+    latitude: place.latitude,
+    longitude: place.longitude,
+  });
+  const intentTransitions = await getIntentTransitions(place.id);
+
+  // fire-and-forget view logging â€” never blocks the render
+  prisma.pageViewLog.create({ data: { placeId: place.id } }).catch(() => { });
+
+  return (
+    <article className="container py-6 sm:py-8 max-w-5xl">
+      <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd.place) }} />
+      {jsonLd.faq && (
+        <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd.faq) }} />
+      )}
+      <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd.breadcrumb) }} />
+
+      <Breadcrumbs
+        items={[
+          { label: "Home", href: "/" },
+          { label: config.pluralLabel, href: `/${config.slug}` },
+          { label: place.name },
+        ]}
+      />
+
+      <header className="mb-5 sm:mb-6">
+        <Badge tone="gold" className="mb-3">{config.label}</Badge>
+        <h1 className="font-display text-2xl sm:text-4xl leading-tight text-balance">{place.name}</h1>
+        <p className="mt-2 flex items-start gap-1.5 text-sm text-muted">
+          <MapPin className="mt-0.5 h-4 w-4 shrink-0" />
+          <span>{[place.address, place.city?.name, place.country.name].filter(Boolean).join(", ")}</span>
+        </p>
+      </header>
+
+      {/* Video first (main video + more videos below); photo gallery when no saved video exists */}
+      {videos.length > 0 ? (
+        <VideoHero videos={videos} placeName={place.name} />
+      ) : (
+        <ImageGallery images={place.media} placeName={place.name} />
+      )}
+
+      <div className="mt-8 sm:mt-10 grid gap-8 sm:gap-10 lg:grid-cols-3">
+        <div className="min-w-0 lg:col-span-2 space-y-8 sm:space-y-10">
+          {summary && (
+            <section>
+              <h2 className="font-display text-2xl mb-3">Overview</h2>
+              <p className="text-muted leading-relaxed whitespace-pre-line">{summary}</p>
+            </section>
+          )}
+
+          {place.amenities && Array.isArray(place.amenities) && place.amenities.length > 0 && (
+            <section>
+              <h2 className="font-display text-2xl mb-3">Amenities</h2>
+              <ul className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                {(place.amenities as string[]).map((a) => (
+                  <li key={a} className="flex items-center gap-2 text-sm text-muted">
+                    <CheckCircle2 className="h-4 w-4 text-teal shrink-0" />
+                    {a}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+
+          {place.roomTypes && Array.isArray(place.roomTypes) && place.roomTypes.length > 0 && (
+            <section>
+              <h2 className="font-display text-2xl mb-3">Room types</h2>
+              <div className="grid sm:grid-cols-2 gap-3">
+                {(place.roomTypes as { name: string; notes?: string }[]).map((r) => (
+                  <div key={r.name} className="rounded-md border border-border bg-surface p-4">
+                    <div className="font-medium text-sm">{r.name}</div>
+                    {r.notes && <div className="text-xs text-muted mt-1">{r.notes}</div>}
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* Photo cards. When there is no video the photos are already in the hero gallery,
+              so they are not repeated here. */}
+          {videos.length > 0 && photos.length > 0 && <PhotoCarousel photos={photos} placeName={place.name} />}
+
+          {place.latitude != null && place.longitude != null && (
+            <section>
+              <h2 className="font-display text-2xl mb-3">Location</h2>
+              <MapEmbed latitude={place.latitude} longitude={place.longitude} name={place.name} />
+            </section>
+          )}
+
+          <FaqSection items={place.faqs.map((f) => ({ question: f.question, answer: f.answer }))} />
+        </div>
+
+        <aside className="space-y-4">
+          <div className="rounded-lg border border-border bg-surface p-5 space-y-3 text-sm">
+            <h2 className="font-display text-lg">Contact</h2>
+            {place.phone && (
+              <a href={`tel:${place.phone}`} className="flex items-center gap-2 hover:text-gold-soft">
+                <Phone className="h-4 w-4 text-muted" /> {place.phone}
+              </a>
+            )}
+            {place.email && (
+              <a href={`mailto:${place.email}`} className="flex items-center gap-2 hover:text-gold-soft break-all">
+                <Mail className="h-4 w-4 text-muted" /> {place.email}
+              </a>
+            )}
+            {place.website && (
+              <a href={place.website} target="_blank" rel="noopener noreferrer" className="flex items-center gap-2 hover:text-gold-soft break-all">
+                <Globe className="h-4 w-4 text-muted" /> Visit website
+              </a>
+            )}
+            {place.googleMapsUrl && (
+              <a href={place.googleMapsUrl} target="_blank" rel="noopener noreferrer" className="flex items-center gap-2 hover:text-gold-soft">
+                <MapPin className="h-4 w-4 text-muted" /> Open in Google Maps
+              </a>
+            )}
+          </div>
+        </aside>
+      </div>
+
+      {nearby.length > 0 && (
+        <section className="mt-12 sm:mt-16">
+          <h2 className="font-display text-2xl mb-4 sm:mb-6">Nearby</h2>
+          <div className="grid gap-4 sm:gap-6 grid-cols-2 md:grid-cols-3">
+            {nearby.map((p) => (
+              <PlaceCard key={p.slug} place={p} />
+            ))}
+          </div>
+        </section>
+      )}
+
+      {intentTransitions.length > 0 && (
+        <section className="mt-10">
+          <h2 className="font-display text-xl mb-4">Continue exploring</h2>
+          <div className="flex flex-wrap gap-2">
+            {intentTransitions.map((t) => (
+              <a key={t.href} href={t.href} className="rounded-md border border-border bg-surface px-3 py-2 text-sm hover:border-gold/50 hover:text-gold-soft transition-colors">
+                {t.label}
+              </a>
+            ))}
+          </div>
+        </section>
+      )}
+
+      <RelatedPlacesSection places={relatedPlaces} />
+    </article>
+  );
+}
+
+
+=================== FILE: components\site\photo-carousel.tsx ===================
+
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import Image from "next/image";
+import { ChevronLeft, ChevronRight, X } from "lucide-react";
+
+type Photo = { url: string; altText: string | null; license: string | null; sourceUrl: string | null };
+
+// Wikimedia Commons photos require visible credit; business-submitted ones don't.
+function credit(p: Photo): { label: string; href: string | null } | null {
+    if (!p.license || !p.license.toLowerCase().startsWith("wikimedia")) return null;
+    const lic = p.license.replace(/^wikimedia-/i, "").toUpperCase();
+    return { label: `Wikimedia Commons Â· ${lic}`, href: p.sourceUrl };
+}
+
+export function PhotoCarousel({ photos, placeName }: { photos: Photo[]; placeName: string }) {
+    const trackRef = useRef<HTMLDivElement>(null);
+    const [canLeft, setCanLeft] = useState(false);
+    const [canRight, setCanRight] = useState(false);
+    const [open, setOpen] = useState<number | null>(null);
+
+    const updateArrows = useCallback(() => {
+        const el = trackRef.current;
+        if (!el) return;
+        setCanLeft(el.scrollLeft > 4);
+        setCanRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 4);
+    }, []);
+
+    useEffect(() => {
+        updateArrows();
+        window.addEventListener("resize", updateArrows);
+        return () => window.removeEventListener("resize", updateArrows);
+    }, [updateArrows, photos.length]);
+
+    useEffect(() => {
+        if (open === null) return;
+        const onKey = (e: KeyboardEvent) => e.key === "Escape" && setOpen(null);
+        document.addEventListener("keydown", onKey);
+        const prev = document.body.style.overflow;
+        document.body.style.overflow = "hidden";
+        return () => {
+            document.removeEventListener("keydown", onKey);
+            document.body.style.overflow = prev;
+        };
+    }, [open]);
+
+    function scrollBy(dir: 1 | -1) {
+        const el = trackRef.current;
+        if (el) el.scrollBy({ left: dir * el.clientWidth * 0.8, behavior: "smooth" });
+    }
+
+    if (photos.length === 0) return null;
+    const active = open !== null ? photos[open] : null;
+    const activeCredit = active ? credit(active) : null;
+
+    return (
+        <section aria-label={`Photos of ${placeName}`}>
+            <h2 className="font-display text-2xl mb-3">Photos</h2>
+
+            <div className="relative">
+                <div
+                    ref={trackRef}
+                    onScroll={updateArrows}
+                    className="flex gap-3 overflow-x-auto no-scrollbar snap-x snap-mandatory scroll-smooth pb-1 sm:gap-4"
+                >
+                    {photos.map((p, i) => {
+                        const c = credit(p);
+                        return (
+                            <div key={p.url} className="w-60 shrink-0 snap-start sm:w-72">
+                                <button
+                                    type="button"
+                                    onClick={() => setOpen(i)}
+                                    aria-label={`Open photo ${i + 1} of ${photos.length}`}
+                                    className="relative block aspect-[4/3] w-full overflow-hidden rounded-lg border border-border bg-surface-raised transition-colors hover:border-gold/50"
+                                >
+                                    <Image
+                                        src={p.url}
+                                        alt={p.altText || `${placeName} photo ${i + 1}`}
+                                        fill
+                                        sizes="(max-width: 640px) 240px, 288px"
+                                        className="object-cover"
+                                    />
+                                </button>
+                                {c && (
+                                    <p className="mt-1 truncate text-[11px] text-muted">
+                                        {c.href ? (
+                                            <a href={c.href} target="_blank" rel="noopener noreferrer" className="hover:text-gold-soft hover:underline">
+                                                {c.label}
+                                            </a>
+                                        ) : (
+                                            c.label
+                                        )}
+                                    </p>
+                                )}
+                            </div>
+                        );
+                    })}
+                </div>
+
+                {canLeft && (
+                    <button
+                        type="button"
+                        aria-label="Scroll photos left"
+                        onClick={() => scrollBy(-1)}
+                        className="absolute left-1 top-[40%] -translate-y-1/2 rounded-full bg-background/80 p-2 shadow backdrop-blur sm:left-2"
+                    >
+                        <ChevronLeft className="h-5 w-5" />
+                    </button>
+                )}
+                {canRight && (
+                    <button
+                        type="button"
+                        aria-label="Scroll photos right"
+                        onClick={() => scrollBy(1)}
+                        className="absolute right-1 top-[40%] -translate-y-1/2 rounded-full bg-background/80 p-2 shadow backdrop-blur sm:right-2"
+                    >
+                        <ChevronRight className="h-5 w-5" />
+                    </button>
+                )}
+            </div>
+
+            {active && (
+                <div
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label={active.altText || `${placeName} photo`}
+                    className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-3 sm:p-6"
+                    onClick={() => setOpen(null)}
+                >
+                    <div className="w-full max-w-4xl" onClick={(e) => e.stopPropagation()}>
+                        <div className="mb-2 flex items-center justify-between gap-3">
+                            <p className="min-w-0 truncate text-xs text-white/80">
+                                {activeCredit ? (
+                                    activeCredit.href ? (
+                                        <a href={activeCredit.href} target="_blank" rel="noopener noreferrer" className="hover:underline">
+                                            {activeCredit.label}
+                                        </a>
+                                    ) : (
+                                        activeCredit.label
+                                    )
+                                ) : (
+                                    placeName
+                                )}
+                            </p>
+                            <button
+                                type="button"
+                                aria-label="Close photo"
+                                onClick={() => setOpen(null)}
+                                className="shrink-0 rounded-full bg-white/10 p-2 text-white hover:bg-white/20"
+                            >
+                                <X className="h-5 w-5" />
+                            </button>
+                        </div>
+                        <div className="relative h-[70vh] w-full">
+                            <Image
+                                src={active.url}
+                                alt={active.altText || `${placeName} photo`}
+                                fill
+                                sizes="(max-width: 1024px) 100vw, 896px"
+                                className="object-contain"
+                            />
+                        </div>
+                    </div>
+                </div>
+            )}
+        </section>
+    );
+}
+
+
+=================== FILE: components\site\video-hero.tsx ===================
+
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ChevronLeft, ChevronRight, Play } from "lucide-react";
+
+type Video = { videoId: string; title: string; thumbnailUrl: string };
+
+// The big 16:9 area. Keyed by videoId from the parent, so picking another video
+// resets it cleanly. The YouTube player is only loaded after a tap.
+function Stage({ video, playing, onPlay }: { video: Video; playing: boolean; onPlay: () => void }) {
+    // Try the sharp 16:9 thumbnail first, fall back to the saved one if it doesn't exist.
+    const [src, setSrc] = useState(`https://i.ytimg.com/vi/${video.videoId}/maxresdefault.jpg`);
+    const [thumbFailed, setThumbFailed] = useState(false);
+
+    function onThumbError() {
+        if (src !== video.thumbnailUrl) setSrc(video.thumbnailUrl);
+        else setThumbFailed(true);
+    }
+
+    return (
+        <div className="relative aspect-video w-full overflow-hidden rounded-lg bg-surface-raised">
+            {playing ? (
+                <iframe
+                    src={`https://www.youtube-nocookie.com/embed/${video.videoId}?autoplay=1&rel=0&playsinline=1`}
+                    title={video.title}
+                    allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+                    allowFullScreen
+                    className="absolute inset-0 h-full w-full"
+                />
+            ) : (
+                <button
+                    type="button"
+                    onClick={onPlay}
+                    aria-label={`Play video: ${video.title}`}
+                    className="group absolute inset-0 block h-full w-full"
+                >
+                    {!thumbFailed && (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img
+                            src={src}
+                            alt=""
+                            fetchPriority="high"
+                            decoding="async"
+                            onError={onThumbError}
+                            onLoad={(e) => {
+                                // YouTube serves a tiny grey placeholder when maxres doesn't exist
+                                if (e.currentTarget.naturalWidth < 400 && src !== video.thumbnailUrl) setSrc(video.thumbnailUrl);
+                            }}
+                            className="absolute inset-0 h-full w-full object-cover"
+                        />
+                    )}
+                    <span className="absolute inset-0 bg-gradient-to-t from-black/60 via-black/10 to-transparent" />
+                    <span className="absolute inset-0 flex items-center justify-center">
+                        <span className="flex h-14 w-14 items-center justify-center rounded-full bg-background/85 shadow-lg backdrop-blur transition-transform group-hover:scale-105 sm:h-20 sm:w-20">
+                            <Play className="h-6 w-6 fill-current sm:h-8 sm:w-8" />
+                        </span>
+                    </span>
+                </button>
+            )}
+        </div>
+    );
+}
+
+// Main visual of a place page: one big video, and the other saved videos as
+// cards underneath. Tapping a card makes it the main video and plays it.
+export function VideoHero({ videos, placeName }: { videos: Video[]; placeName: string }) {
+    const [activeId, setActiveId] = useState<string | undefined>(videos[0]?.videoId);
+    const [playing, setPlaying] = useState(false);
+    const stageRef = useRef<HTMLDivElement>(null);
+    const trackRef = useRef<HTMLDivElement>(null);
+    const [canLeft, setCanLeft] = useState(false);
+    const [canRight, setCanRight] = useState(false);
+
+    const active = videos.find((v) => v.videoId === activeId) ?? videos[0];
+    const others = active ? videos.filter((v) => v.videoId !== active.videoId) : [];
+
+    const updateArrows = useCallback(() => {
+        const el = trackRef.current;
+        if (!el) return;
+        setCanLeft(el.scrollLeft > 4);
+        setCanRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 4);
+    }, []);
+
+    useEffect(() => {
+        updateArrows();
+        window.addEventListener("resize", updateArrows);
+        return () => window.removeEventListener("resize", updateArrows);
+    }, [updateArrows, others.length]);
+
+    function scrollBy(dir: 1 | -1) {
+        const el = trackRef.current;
+        if (el) el.scrollBy({ left: dir * el.clientWidth * 0.8, behavior: "smooth" });
+    }
+
+    function pick(v: Video) {
+        setActiveId(v.videoId);
+        setPlaying(true); // user tapped, so playing right away is expected
+        stageRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+
+    if (!active) return null;
+
+    return (
+        <section aria-label={`Videos of ${placeName}`} className="space-y-4">
+            <div ref={stageRef} className="scroll-mt-20 space-y-3">
+                <Stage key={active.videoId} video={active} playing={playing} onPlay={() => setPlaying(true)} />
+                <p className="line-clamp-2 text-sm font-medium">{active.title}</p>
+            </div>
+
+            {others.length > 0 && (
+                <div>
+                    <h2 className="mb-2 font-display text-lg">More videos</h2>
+                    <div className="relative">
+                        <div
+                            ref={trackRef}
+                            onScroll={updateArrows}
+                            className="no-scrollbar flex snap-x snap-mandatory gap-3 overflow-x-auto scroll-smooth pb-1"
+                        >
+                            {others.map((v) => (
+                                <button
+                                    key={v.videoId}
+                                    type="button"
+                                    onClick={() => pick(v)}
+                                    aria-label={`Play ${v.title}`}
+                                    className="group w-44 shrink-0 snap-start text-left sm:w-56"
+                                >
+                                    <div className="relative aspect-video overflow-hidden rounded-md border border-border bg-surface-raised transition-colors group-hover:border-gold/50">
+                                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                                        <img src={v.thumbnailUrl} alt="" loading="lazy" decoding="async" className="h-full w-full object-cover" />
+                                        <span className="absolute inset-0 flex items-center justify-center bg-black/15 transition-colors group-hover:bg-black/30">
+                                            <span className="rounded-full bg-background/80 p-1.5 backdrop-blur">
+                                                <Play className="h-3.5 w-3.5 fill-current" />
+                                            </span>
+                                        </span>
+                                    </div>
+                                    <p className="mt-1.5 line-clamp-2 text-xs">{v.title}</p>
+                                </button>
+                            ))}
+                        </div>
+
+                        {canLeft && (
+                            <button
+                                type="button"
+                                aria-label="Scroll videos left"
+                                onClick={() => scrollBy(-1)}
+                                className="absolute left-1 top-[30%] -translate-y-1/2 rounded-full bg-background/80 p-2 shadow backdrop-blur"
+                            >
+                                <ChevronLeft className="h-5 w-5" />
+                            </button>
+                        )}
+                        {canRight && (
+                            <button
+                                type="button"
+                                aria-label="Scroll videos right"
+                                onClick={() => scrollBy(1)}
+                                className="absolute right-1 top-[30%] -translate-y-1/2 rounded-full bg-background/80 p-2 shadow backdrop-blur"
+                            >
+                                <ChevronRight className="h-5 w-5" />
+                            </button>
+                        )}
+                    </div>
+                </div>
+            )}
+        </section>
+    );
+}
+
+
+=================== FILE: components\site\video-carousel.tsx ===================
+
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ChevronLeft, ChevronRight, Play, X } from "lucide-react";
+
+type Video = { videoId: string; title: string; channelTitle: string | null; thumbnailUrl: string };
+
+export function VideoCarousel({ videos, placeName }: { videos: Video[]; placeName: string }) {
+    const trackRef = useRef<HTMLDivElement>(null);
+    const [canLeft, setCanLeft] = useState(false);
+    const [canRight, setCanRight] = useState(false);
+    const [playing, setPlaying] = useState<Video | null>(null);
+
+    // Arrows only appear when the cards actually overflow (i.e. there are
+    // more videos than fit), and each hides at its end of the track.
+    const updateArrows = useCallback(() => {
+        const el = trackRef.current;
+        if (!el) return;
+        setCanLeft(el.scrollLeft > 4);
+        setCanRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 4);
+    }, []);
+
+    useEffect(() => {
+        updateArrows();
+        window.addEventListener("resize", updateArrows);
+        return () => window.removeEventListener("resize", updateArrows);
+    }, [updateArrows, videos.length]);
+
+    useEffect(() => {
+        if (!playing) return;
+        const onKey = (e: KeyboardEvent) => e.key === "Escape" && setPlaying(null);
+        document.addEventListener("keydown", onKey);
+        const prev = document.body.style.overflow;
+        document.body.style.overflow = "hidden";
+        return () => {
+            document.removeEventListener("keydown", onKey);
+            document.body.style.overflow = prev;
+        };
+    }, [playing]);
+
+    function scrollBy(dir: 1 | -1) {
+        const el = trackRef.current;
+        if (!el) return;
+        el.scrollBy({ left: dir * el.clientWidth * 0.8, behavior: "smooth" });
+    }
+
+    if (videos.length === 0) return null;
+
+    return (
+        <section aria-label={`Videos about ${placeName}`}>
+            <h2 className="font-display text-2xl mb-3">Videos</h2>
+
+            <div className="relative">
+                <div
+                    ref={trackRef}
+                    onScroll={updateArrows}
+                    className="flex gap-4 overflow-x-auto no-scrollbar snap-x snap-mandatory scroll-smooth pb-1"
+                >
+                    {videos.map((v) => (
+                        <button
+                            key={v.videoId}
+                            type="button"
+                            onClick={() => setPlaying(v)}
+                            className="group w-64 sm:w-72 shrink-0 snap-start overflow-hidden rounded-lg border border-border bg-surface text-left transition-colors hover:border-gold/50"
+                        >
+                            <div className="relative aspect-video bg-surface-raised">
+                                {/* eslint-disable-next-line @next/next/no-img-element */}
+                                <img src={v.thumbnailUrl} alt="" loading="lazy" className="h-full w-full object-cover" />
+                                <span className="absolute inset-0 flex items-center justify-center bg-black/20 transition-colors group-hover:bg-black/35">
+                                    <span className="rounded-full bg-background/80 p-3 backdrop-blur">
+                                        <Play className="h-5 w-5 fill-current" />
+                                    </span>
+                                </span>
+                            </div>
+                            <div className="p-3">
+                                <div className="line-clamp-2 text-sm font-medium">{v.title}</div>
+                                {v.channelTitle && <div className="mt-1 truncate text-xs text-muted">{v.channelTitle}</div>}
+                            </div>
+                        </button>
+                    ))}
+                </div>
+
+                {canLeft && (
+                    <button
+                        type="button"
+                        aria-label="Scroll videos left"
+                        onClick={() => scrollBy(-1)}
+                        className="absolute left-2 top-[35%] -translate-y-1/2 rounded-full bg-background/80 p-2 backdrop-blur shadow"
+                    >
+                        <ChevronLeft className="h-5 w-5" />
+                    </button>
+                )}
+                {canRight && (
+                    <button
+                        type="button"
+                        aria-label="Scroll videos right"
+                        onClick={() => scrollBy(1)}
+                        className="absolute right-2 top-[35%] -translate-y-1/2 rounded-full bg-background/80 p-2 backdrop-blur shadow"
+                    >
+                        <ChevronRight className="h-5 w-5" />
+                    </button>
+                )}
+            </div>
+
+            {playing && (
+                <div
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label={playing.title}
+                    className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4"
+                    onClick={() => setPlaying(null)}
+                >
+                    <div className="w-full max-w-4xl" onClick={(e) => e.stopPropagation()}>
+                        <div className="mb-2 flex items-start justify-between gap-4">
+                            <p className="line-clamp-2 text-sm text-white">{playing.title}</p>
+                            <button
+                                type="button"
+                                aria-label="Close video"
+                                onClick={() => setPlaying(null)}
+                                className="shrink-0 rounded-full bg-white/10 p-2 text-white hover:bg-white/20"
+                            >
+                                <X className="h-5 w-5" />
+                            </button>
+                        </div>
+                        <div className="aspect-video w-full overflow-hidden rounded-lg bg-black">
+                            <iframe
+                                src={`https://www.youtube-nocookie.com/embed/${playing.videoId}?autoplay=1&rel=0`}
+                                title={playing.title}
+                                allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+                                allowFullScreen
+                                className="h-full w-full"
+                            />
+                        </div>
+                    </div>
+                </div>
+            )}
+        </section>
+    );
+}
+
+
+=================== FILE: app\sitemap.ts ===================
+
+import type { MetadataRoute } from "next";
+import { prisma } from "@/lib/prisma";
+import { CATEGORY_CONFIG } from "@/lib/categories";
+
+const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL || "https://horizonspot.site";
+
+// Next.js splits this automatically once it exceeds ~50,000 URLs by
+// generating sitemap.xml/[id] variants if you export generateSitemaps() â€”
+// add that once place count approaches that range. Fine as a single file
+// well beyond your initial East Africa catalogue size.
+export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
+  const places = await prisma.place.findMany({
+    where: { status: "PUBLISHED" },
+    select: { slug: true, category: true, updatedAt: true },
+  });
+
+  const placeUrls: MetadataRoute.Sitemap = places.map((p) => ({
+    url: `${SITE_URL}/${CATEGORY_CONFIG[p.category].slug}/${p.slug}`,
+    lastModified: p.updatedAt,
+    changeFrequency: "weekly",
+    priority: 0.8,
+  }));
+
+  const categoryUrls: MetadataRoute.Sitemap = Object.values(CATEGORY_CONFIG).map((c) => ({
+    url: `${SITE_URL}/${c.slug}`,
+    changeFrequency: "daily",
+    priority: 0.6,
+  }));
+
+  // Only INDEXABLE discovery pages are ever included â€” DRAFT/RETIRED pages
+  // stay out of the sitemap entirely (Section 23's explicit "no sitemap
+  // pollution" rule).
+  const discoveryPages = await prisma.discoveryPage.findMany({
+    where: { status: "INDEXABLE" },
+    select: { slug: true, updatedAt: true },
+  });
+  const discoveryUrls: MetadataRoute.Sitemap = discoveryPages.map((d) => ({
+    url: `${SITE_URL}/discover/${d.slug}`,
+    lastModified: d.updatedAt,
+    changeFrequency: "weekly",
+    priority: 0.7,
+  }));
+
+  return [{ url: SITE_URL, changeFrequency: "daily", priority: 1.0 }, ...categoryUrls, ...discoveryUrls, ...placeUrls];
+  return [{ url: SITE_URL, changeFrequency: "daily", priority: 1.0 }, ...categoryUrls, ...placeUrls];
+}
+
+
+
+=================== FILE: app\admin\(protected)\youtube\page.tsx ===================
+
+import Link from "next/link";
+import { CheckCircle2, Clock, Film, Layers, MapPin, Video, VideoOff, XCircle, AlertTriangle, Search } from "lucide-react";
+import type { Prisma } from "@prisma/client";
+import { prisma } from "@/lib/prisma";
+import { StatCard } from "@/components/admin/stat-card";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Table, Thead, Th, Td } from "@/components/ui/table";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { VideoIngestionPanel } from "@/components/admin/youtube/ingestion-panel";
+import { RetryPlaceButton } from "@/components/admin/youtube/retry-place-button";
+import { DAILY_QUOTA_BUDGET, SEARCH_COST, TARGET_VIDEOS, quotaUsedToday } from "@/lib/youtube";
+import { ADMIN_MODES, countForMode, getActiveRun, getVideoStats } from "@/lib/youtubeIngestion";
+
+export const dynamic = "force-dynamic";
+
+const FILTERS = [
+    { key: "", label: "All" },
+    { key: "zero", label: "No videos" },
+    { key: "pending", label: "Pending" },
+    { key: "found", label: "Found" },
+    { key: "unavailable", label: "Unavailable" },
+    { key: "failed", label: "Failed" },
+] as const;
+
+const MODE_LABEL: Record<string, string> = {
+    ALL: "Ingest all",
+    ZERO: "No videos",
+    MORE: "Find more",
+    RETRY_UNAVAILABLE: "Retry unavailable",
+    PENDING: "Pending",
+    SCHEDULED: "Scheduled",
+};
+
+const statusTone = { FOUND: "teal", PENDING: "gold", NONE_FOUND: "muted", FAILED: "clay" } as const;
+const statusLabel = { FOUND: "Found", PENDING: "Pending", NONE_FOUND: "Unavailable", FAILED: "Failed" } as const;
+const runTone = { RUNNING: "gold", COMPLETED: "teal", STOPPED: "clay", FAILED: "clay" } as const;
+
+function fmt(d: Date | null) {
+    return d ? d.toLocaleDateString() : "â€”";
+}
+
+export default async function YouTubeVideosPage({ searchParams }: { searchParams: { q?: string; filter?: string } }) {
+    const q = (searchParams.q ?? "").trim();
+    const filter = FILTERS.some((f) => f.key === searchParams.filter) ? (searchParams.filter ?? "") : "";
+
+    const filterWhere: Prisma.PlaceWhereInput =
+        filter === "zero" ? { videos: { none: {} } }
+            : filter === "pending" ? { videoStatus: "PENDING" }
+                : filter === "found" ? { videoStatus: "FOUND" }
+                    : filter === "unavailable" ? { videoStatus: "NONE_FOUND" }
+                        : filter === "failed" ? { videoStatus: "FAILED" }
+                            : {};
+
+    const where: Prisma.PlaceWhereInput = {
+        AND: [
+            filterWhere,
+            q
+                ? {
+                    OR: [
+                        { name: { contains: q, mode: "insensitive" } },
+                        { city: { name: { contains: q, mode: "insensitive" } } },
+                        { country: { name: { contains: q, mode: "insensitive" } } },
+                    ],
+                }
+                : {},
+        ],
+    };
+
+    const [stats, activeRun, quotaUsed, eligibleCounts, recentRuns, places, matched] = await Promise.all([
+        getVideoStats(),
+        getActiveRun(),
+        quotaUsedToday(),
+        Promise.all(ADMIN_MODES.map((m) => countForMode(m))),
+        prisma.videoIngestionRun.findMany({ orderBy: { startedAt: "desc" }, take: 10 }),
+        prisma.place.findMany({
+            where,
+            orderBy: { updatedAt: "desc" },
+            take: 100,
+            select: {
+                id: true,
+                name: true,
+                category: true,
+                videoStatus: true,
+                videosCheckedAt: true,
+                videoNextSearchAt: true,
+                videoSearchAttempts: true,
+                videoFailCount: true,
+                city: { select: { name: true } },
+                country: { select: { name: true } },
+                _count: { select: { videos: true } },
+            },
+        }),
+        prisma.place.count({ where }),
+    ]);
+
+    const eligible = Object.fromEntries(ADMIN_MODES.map((m, i) => [m, eligibleCounts[i]])) as Record<
+        "ALL" | "ZERO" | "MORE" | "RETRY_UNAVAILABLE" | "PENDING",
+        number
+    >;
+    const quotaLeft = Math.max(0, DAILY_QUOTA_BUDGET - quotaUsed);
+    const searchesLeft = Math.floor(quotaLeft / SEARCH_COST);
+    const now = new Date();
+
+    function hrefWith(patch: { q?: string; filter?: string }) {
+        const next = { q, filter, ...patch };
+        const qs = new URLSearchParams();
+        if (next.q) qs.set("q", next.q);
+        if (next.filter) qs.set("filter", next.filter);
+        const s = qs.toString();
+        return s ? `/admin/youtube?${s}` : "/admin/youtube";
+    }
+
+    return (
+        <div className="space-y-8">
+            <div>
+                <h1 className="font-display text-2xl">YouTube videos</h1>
+                <p className="mt-1 text-sm text-muted">
+                    Finds relevant YouTube videos for every place. New places join the queue automatically; this page lets you run discovery on demand.
+                </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
+                <StatCard label="Total places" value={stats.total} icon={MapPin} tone="gold" />
+                <StatCard label="Zero videos" value={stats.zero} icon={VideoOff} tone="clay" />
+                <StatCard label="1 video" value={stats.one} icon={Video} tone="gold" />
+                <StatCard label="2 videos" value={stats.two} icon={Film} tone="gold" />
+                <StatCard label={`${TARGET_VIDEOS}+ videos`} value={stats.threePlus} icon={CheckCircle2} tone="teal" />
+                <StatCard label="Waiting (pending)" value={stats.pending} icon={Clock} tone="gold" />
+                <StatCard label="Found" value={stats.found} icon={Layers} tone="teal" />
+                <StatCard label="Unavailable" value={stats.unavailable} icon={AlertTriangle} tone="clay" />
+                <StatCard label="Failed searches" value={stats.failed} icon={XCircle} tone="clay" />
+            </div>
+
+            <p className="text-xs text-muted">
+                YouTube quota used today by this app: {quotaUsed} of a {DAILY_QUOTA_BUDGET} budget (about {searchesLeft} searches left). It resets at midnight Pacific time.
+                Note: other apps using the same API key are not counted here.
+            </p>
+
+            <VideoIngestionPanel
+                initialRun={activeRun}
+                eligible={eligible}
+                searchesLeft={searchesLeft}
+                target={TARGET_VIDEOS}
+            />
+
+            <Card>
+                <CardHeader><CardTitle>Recent runs</CardTitle></CardHeader>
+                <CardContent className="p-0">
+                    <Table className="border-0">
+                        <Thead>
+                            <tr>
+                                <Th>Run</Th>
+                                <Th>Status</Th>
+                                <Th>Processed</Th>
+                                <Th>Places found</Th>
+                                <Th>Videos added</Th>
+                                <Th>Unavailable</Th>
+                                <Th>Failed</Th>
+                                <Th>Started</Th>
+                            </tr>
+                        </Thead>
+                        <tbody>
+                            {recentRuns.map((r) => (
+                                <tr key={r.id}>
+                                    <Td className="font-medium">{MODE_LABEL[r.mode] ?? r.mode}<span className="ml-1 text-xs text-muted">({r.triggeredBy})</span></Td>
+                                    <Td><Badge tone={runTone[r.status as keyof typeof runTone] ?? "muted"}>{r.status}</Badge></Td>
+                                    <Td>{r.processed}/{r.totalQueued}</Td>
+                                    <Td>{r.foundCount}</Td>
+                                    <Td>{r.videosAdded}</Td>
+                                    <Td>{r.unavailableCount}</Td>
+                                    <Td className={r.failedCount > 0 ? "text-clay" : undefined}>{r.failedCount}</Td>
+                                    <Td className="text-muted">{r.startedAt.toLocaleString()}</Td>
+                                </tr>
+                            ))}
+                        </tbody>
+                    </Table>
+                    {recentRuns.length === 0 && <p className="p-5 text-sm text-muted">No runs yet.</p>}
+                </CardContent>
+            </Card>
+
+            <div className="space-y-4">
+                <h2 className="font-display text-xl">Places</h2>
+
+                <form action="/admin/youtube" method="get" className="flex flex-wrap gap-2">
+                    <div className="relative min-w-[220px] flex-1">
+                        <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted" />
+                        <input
+                            type="search"
+                            name="q"
+                            defaultValue={q}
+                            placeholder="Search by place, city or countryâ€¦"
+                            className="w-full rounded-md border border-border bg-surface py-2 pl-9 pr-3 text-sm outline-none focus:border-gold/60"
+                        />
+                    </div>
+                    {filter && <input type="hidden" name="filter" value={filter} />}
+                    <Button type="submit">Search</Button>
+                </form>
+
+                <div className="flex flex-wrap gap-2">
+                    {FILTERS.map((f) => (
+                        <Link
+                            key={f.key}
+                            href={hrefWith({ filter: f.key })}
+                            className={
+                                "rounded-full border px-3 py-1 text-xs transition-colors " +
+                                (filter === f.key ? "border-gold bg-gold/15 text-gold-soft" : "border-border text-muted hover:border-gold/50 hover:text-gold-soft")
+                            }
+                        >
+                            {f.label}
+                        </Link>
+                    ))}
+                </div>
+
+                <p className="text-xs text-muted">{matched} place{matched === 1 ? "" : "s"}{matched > 100 ? " (showing the latest 100)" : ""}</p>
+
+                <Table>
+                    <Thead>
+                        <tr>
+                            <Th>Place</Th>
+                            <Th>Videos</Th>
+                            <Th>Status</Th>
+                            <Th>Last search</Th>
+                            <Th>Next search</Th>
+                            <Th>Actions</Th>
+                        </tr>
+                    </Thead>
+                    <tbody>
+                        {places.map((p) => {
+                            const count = p._count.videos;
+                            const next =
+                                p.videoStatus === "FOUND" && count >= TARGET_VIDEOS
+                                    ? "Complete"
+                                    : p.videoNextSearchAt && p.videoNextSearchAt > now
+                                        ? fmt(p.videoNextSearchAt)
+                                        : "Eligible now";
+                            return (
+                                <tr key={p.id} className="hover:bg-surface-raised/50">
+                                    <Td>
+                                        <Link href={`/admin/places/${p.id}`} className="font-medium hover:text-gold-soft">{p.name}</Link>
+                                        <div className="text-xs text-muted">{[p.city?.name, p.country.name].filter(Boolean).join(", ")}</div>
+                                    </Td>
+                                    <Td className={count === 0 ? "text-clay" : undefined}>{count} / {TARGET_VIDEOS}</Td>
+                                    <Td>
+                                        <Badge tone={statusTone[p.videoStatus]}>{statusLabel[p.videoStatus]}</Badge>
+                                        {p.videoFailCount > 0 && <div className="mt-1 text-[11px] text-clay">{p.videoFailCount} failed attempt{p.videoFailCount === 1 ? "" : "s"}</div>}
+                                    </Td>
+                                    <Td className="text-muted">{fmt(p.videosCheckedAt)}</Td>
+                                    <Td className="text-muted">{next}</Td>
+                                    <Td><RetryPlaceButton placeId={p.id} disabled={count >= TARGET_VIDEOS} /></Td>
+                                </tr>
+                            );
+                        })}
+                    </tbody>
+                </Table>
+                {places.length === 0 && <p className="text-sm text-muted">No places match.</p>}
+            </div>
+        </div>
+    );
+}
+
+
+=================== FILE: tailwind.config.ts ===================
+
+import type { Config } from "tailwindcss";
+
+const config: Config = {
+  darkMode: "class",
+  content: [
+    "./app/**/*.{ts,tsx}",
+    "./components/**/*.{ts,tsx}",
+  ],
+  theme: {
+    container: {
+      center: true,
+      padding: "1.25rem",
+      screens: { "2xl": "1280px" },
+    },
+    extend: {
+      colors: {
+        background: "hsl(var(--background))",
+        surface: "hsl(var(--surface))",
+        "surface-raised": "hsl(var(--surface-raised))",
+        border: "hsl(var(--border))",
+        foreground: "hsl(var(--foreground))",
+        muted: "hsl(var(--muted))",
+        gold: {
+          DEFAULT: "hsl(var(--gold))",
+          soft: "hsl(var(--gold-soft))",
+        },
+        teal: {
+          DEFAULT: "hsl(var(--teal))",
+        },
+        clay: "hsl(var(--clay))",
+      },
+      fontFamily: {
+        display: ["var(--font-display)", "serif"],
+        sans: ["var(--font-sans)", "sans-serif"],
+        mono: ["var(--font-mono)", "monospace"],
+      },
+      borderRadius: {
+        sm: "6px",
+        md: "10px",
+        lg: "16px",
+        xl: "22px",
+      },
+      boxShadow: {
+        panel: "0 1px 0 0 hsl(var(--border)), 0 12px 32px -16px rgba(0,0,0,0.5)",
+      },
+      backgroundImage: {
+        "route-dots": "radial-gradient(hsl(var(--gold) / 0.55) 1.2px, transparent 1.2px)",
+      },
+    },
+  },
+  plugins: [],
+};
+
+export default config;
+
+
+
+=================== FILE: app\globals.css ===================
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  /* Dusk-over-savanna palette â€” a night sky base with gold (sunset) and
+     teal (highland lake) accents. Chosen specifically to avoid the generic
+     cream+terracotta AI-default look while still feeling warm and East
+     African rather than corporate-tech-dark. */
+  --background: 160 18% 7%;
+  --surface: 160 15% 10%;
+  --surface-raised: 160 14% 14%;
+  --border: 160 12% 20%;
+  --foreground: 40 30% 94%;
+  --muted: 150 8% 62%;
+  --gold: 38 68% 60%;
+  --gold-soft: 38 55% 78%;
+  --teal: 174 40% 48%;
+  --clay: 16 55% 58%;
+}
+
+* {
+  border-color: hsl(var(--border));
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  background-color: hsl(var(--background));
+  color: hsl(var(--foreground));
+  font-feature-settings: "ss01" 1, "cv01" 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+:focus-visible {
+  outline: 2px solid hsl(var(--gold));
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* Signature element: a dotted "route line" used as a section divider,
+   evoking a travel itinerary line between waypoints. */
+.route-divider {
+  position: relative;
+  height: 2px;
+  background-image: linear-gradient(to right, hsl(var(--border)) 50%, transparent 0%);
+  background-position: top;
+  background-size: 10px 2px;
+  background-repeat: repeat-x;
+}
+
+.route-divider::before,
+.route-divider::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: hsl(var(--gold));
+  transform: translateY(-50%);
+}
+.route-divider::before { left: 0; }
+.route-divider::after { right: 0; }
+
+.text-balance {
+  text-wrap: balance;
+}
+
+.no-scrollbar::-webkit-scrollbar { display: none; }
+.no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+

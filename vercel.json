@@ -1,29 +1,13 @@
 {
   "crons": [
     { "path": "/api/cron/ingest", "schedule": "0 2 * * *" },
-    {
-      "path": "/api/cron/google-discovery",
-      "schedule": "0 3 * * *"
-    },
-    {
-      "path": "/api/cron/google-cleanup",
-      "schedule": "0 4 * * *"
-    },
-    {
-      "path": "/api/cron/seo-intelligence",
-      "schedule": "0 5 * * *"
-    },
-    {
-      "path": "/api/cron/discovery-intelligence",
-      "schedule": "0 6 * * *"
-    },
-    {
-      "path": "/api/cron/search-console-sync",
-      "schedule": "0 7 * * *"
-    },
-    {
-      "path": "/api/cron/youtube-videos",
-      "schedule": "0 3 * * *"
-    }
+    { "path": "/api/cron/google-discovery", "schedule": "0 3 * * *" },
+    { "path": "/api/cron/google-cleanup", "schedule": "0 4 * * *" },
+    { "path": "/api/cron/seo-intelligence", "schedule": "0 5 * * *" },
+    { "path": "/api/cron/discovery-intelligence", "schedule": "0 6 * * *" },
+    { "path": "/api/cron/search-console-sync", "schedule": "0 7 * * *" },
+    { "path": "/api/cron/youtube-videos", "schedule": "0 3 * * *" },
+    { "path": "/api/cron/video-discovery", "schedule": "0 8 * * *" },
+    { "path": "/api/cron/video-maintenance", "schedule": "0 9 * * *" }
   ]
 }

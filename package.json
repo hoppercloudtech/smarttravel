@@ -17,7 +17,9 @@
     "db:migrate": "prisma migrate dev",
     "db:studio": "prisma studio",
     "db:seed": "tsx scripts/seed.ts",
-    "ingest": "tsx jobs/run-ingest.ts"
+    "ingest": "tsx jobs/run-ingest.ts",
+    "test": "tsx --test tests/*.test.ts",
+    "video:backfill": "tsx scripts/backfill-video-library.ts"
   },
   "dependencies": {
     "@auth/prisma-adapter": "^2.7.4",

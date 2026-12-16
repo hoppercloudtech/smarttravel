@@ -6,8 +6,7 @@ const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL || "https://horizonspot.site";
 
 // Next.js splits this automatically once it exceeds ~50,000 URLs by
 // generating sitemap.xml/[id] variants if you export generateSitemaps() —
-// add that once place count approaches that range. Fine as a single file
-// well beyond your initial East Africa catalogue size.
+// add that once place count approaches that range.
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   const places = await prisma.place.findMany({
     where: { status: "PUBLISHED" },
@@ -27,9 +26,7 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     priority: 0.6,
   }));
 
-  // Only INDEXABLE discovery pages are ever included — DRAFT/RETIRED pages
-  // stay out of the sitemap entirely (Section 23's explicit "no sitemap
-  // pollution" rule).
+  // Only INDEXABLE discovery pages are ever included — DRAFT/RETIRED stay out.
   const discoveryPages = await prisma.discoveryPage.findMany({
     where: { status: "INDEXABLE" },
     select: { slug: true, updatedAt: true },
@@ -41,6 +38,15 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     priority: 0.7,
   }));
 
-  return [{ url: SITE_URL, changeFrequency: "daily", priority: 1.0 }, ...categoryUrls, ...discoveryUrls, ...placeUrls];
-  return [{ url: SITE_URL, changeFrequency: "daily", priority: 1.0 }, ...categoryUrls, ...placeUrls];
+  const exploreUrl: MetadataRoute.Sitemap = [
+    { url: `${SITE_URL}/explore`, changeFrequency: "daily", priority: 0.7 },
+  ];
+
+  return [
+    { url: SITE_URL, changeFrequency: "daily", priority: 1.0 },
+    ...exploreUrl,
+    ...categoryUrls,
+    ...discoveryUrls,
+    ...placeUrls,
+  ];
 }
