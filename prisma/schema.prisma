@@ -914,17 +914,62 @@ model SeoExperiment {
 // ============================================================================
 // HorizonSpot Video Library (multi-platform)
 // ============================================================================
-enum VideoPlatform { TIKTOK INSTAGRAM YOUTUBE }
-enum VideoFormat { SHORT LONG }
-enum DiscoveryProvider { SHORTSINTEL YOUTUBE_DATA_API }
-enum LibraryVideoStatus { ACTIVE UNAVAILABLE HIDDEN REMOVED }
-enum VideoVerificationStatus { UNVERIFIED VERIFIED FAILED }
-enum DiscoveryRunStatus { PENDING RUNNING COMPLETED STOPPED FAILED PARTIALLY_COMPLETED }
-enum VideoEventType {
-  VIDEO_IMPRESSION VIDEO_PLAY VIDEO_PAUSE VIDEO_COMPLETION WATCH_DURATION VIDEO_REPLAY
-  VIDEO_LIKE VIDEO_SAVE VIDEO_SHARE PLACE_PROFILE_CLICK EXPLORE_PLACE_CLICK
+enum VideoPlatform {
+  TIKTOK
+  INSTAGRAM
+  YOUTUBE
 }
-enum ReactionKind { LIKE SAVE }
+
+enum VideoFormat {
+  SHORT
+  LONG
+}
+
+enum DiscoveryProvider {
+  SHORTSINTEL
+  YOUTUBE_DATA_API
+}
+
+enum LibraryVideoStatus {
+  ACTIVE
+  UNAVAILABLE
+  HIDDEN
+  REMOVED
+}
+
+enum VideoVerificationStatus {
+  UNVERIFIED
+  VERIFIED
+  FAILED
+}
+
+enum DiscoveryRunStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  STOPPED
+  FAILED
+  PARTIALLY_COMPLETED
+}
+
+enum VideoEventType {
+  VIDEO_IMPRESSION
+  VIDEO_PLAY
+  VIDEO_PAUSE
+  VIDEO_COMPLETION
+  WATCH_DURATION
+  VIDEO_REPLAY
+  VIDEO_LIKE
+  VIDEO_SAVE
+  VIDEO_SHARE
+  PLACE_PROFILE_CLICK
+  EXPLORE_PLACE_CLICK
+}
+
+enum ReactionKind {
+  LIKE
+  SAVE
+}
 
 model LibraryVideo {
   id                 String                  @id @default(cuid())
