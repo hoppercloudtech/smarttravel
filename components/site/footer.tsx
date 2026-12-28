@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { OsmAttribution } from "@/components/site/osm-attribution";
 
 const COUNTRIES = ["Uganda", "Kenya", "Tanzania", "Rwanda", "Burundi", "South Sudan"];
 
@@ -39,9 +40,12 @@ export function SiteFooter() {
         </div>
       </div>
       <div className="route-divider container" />
-      <div className="container py-6 text-xs text-muted flex justify-between">
-        <span>© {new Date().getFullYear()} SmartTravel</span>
-        <span>Made for East Africa</span>
+      <div className="container py-6 text-xs text-muted space-y-2">
+        <OsmAttribution className="text-xs text-muted" />
+        <div className="flex justify-between">
+          <span>© {new Date().getFullYear()} SmartTravel</span>
+          <span>Made for East Africa</span>
+        </div>
       </div>
     </footer>
   );

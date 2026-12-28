@@ -234,6 +234,7 @@ model Place {
   @@index([slug])
   @@map("places")
   @@index([videoStatus, videoNextSearchAt])
+  @@unique([source, sourceRef])
 }
 // One row per ingestion run (admin button or cron). activeKey is unique while a
 // run is RUNNING, so two runs can never be active at the same time.
@@ -1206,4 +1207,211 @@ model ViewerReaction {
   @@unique([viewerKey, videoId, kind])
   @@index([viewerKey, kind, createdAt])
   @@map("viewer_reactions")
+}
+// ============================================================================
+// Country-Wide Ingestion (independent engine) - additive only.
+// ============================================================================
+
+enum CountryRunStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  PARTIALLY_COMPLETED
+  FAILED
+  PAUSED
+}
+
+enum CountryTaskStatus {
+  PENDING
+  PROCESSING
+  DONE
+  FAILED
+  SPLIT
+}
+
+model CountryIngestionRun {
+  id           String           @id @default(cuid())
+  countryKey   String
+  countryName  String
+  countryNames Json?
+  countryCode  String?
+  osmRef       String
+  status       CountryRunStatus @default(PENDING)
+  phase        String           @default("GEOGRAPHY")
+  dryRun       Boolean          @default(true)
+  autoPublish  Boolean          @default(false)
+  categories   Json
+  tileSize     Float            @default(0.5)
+  boundary     Json?
+  adminAreas   Json?
+  countryId    String?
+  openKey      String?          @unique
+  activeKey    String?          @unique
+  leaseUntil   DateTime?
+  lastError    String?
+  createdBy    String?
+  createdAt    DateTime         @default(now())
+  startedAt    DateTime?
+  finishedAt   DateTime?
+  updatedAt    DateTime         @updatedAt
+
+  tasks      CountryGeoTask[]
+  candidates CountryPlaceCandidate[]
+
+  @@index([status])
+  @@map("cw_runs")
+}
+
+model CountryGeoTask {
+  id             String              @id @default(cuid())
+  runId          String
+  run            CountryIngestionRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  parentId       String?
+  depth          Int                 @default(0)
+  south          Float
+  west           Float
+  north          Float
+  east           Float
+  adminPath      Json?
+  status         CountryTaskStatus   @default(PENDING)
+  attempts       Int                 @default(0)
+  nextAttemptAt  DateTime            @default(now())
+  leaseUntil     DateTime?
+  errorCode      String?
+  elementCount   Int?
+  candidateCount Int?
+  duplicateCount Int?
+  outsideCount   Int?
+  startedAt      DateTime?
+  finishedAt     DateTime?
+  createdAt      DateTime            @default(now())
+
+  @@unique([runId, depth, south, west])
+  @@index([runId, status, nextAttemptAt])
+  @@map("cw_tasks")
+}
+
+model CountryPlaceCandidate {
+  id            String              @id @default(cuid())
+  runId         String
+  run           CountryIngestionRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  taskId        String?
+  provider      String              @default("osm")
+  externalId    String
+  name          String
+  category      PlaceCategory
+  latitude      Float
+  longitude     Float
+  data          Json
+  geoConfidence String              @default("HIGH")
+  cityName      String?
+  cityLat       Float?
+  cityLon       Float?
+  districtName  String?
+  outcome       String              @default("STAGED")
+  placeId       String?
+  matchTier     Int?
+  reason        String?
+  createdAt     DateTime            @default(now())
+  processedAt   DateTime?
+
+  @@unique([runId, provider, externalId])
+  @@index([runId, outcome])
+  @@index([taskId])
+  @@map("cw_candidates")
+}
+
+model PlaceSourceIdentity {
+  id         String   @id @default(cuid())
+  placeId    String
+  provider   String
+  externalId String
+  runId      String?
+  createdAt  DateTime @default(now())
+
+  @@unique([provider, externalId])
+  @@index([placeId])
+  @@map("cw_place_identities")
+}
+
+model PlaceDedupReview {
+  id          String    @id @default(cuid())
+  runId       String
+  candidateId String
+  placeId     String
+  provider    String
+  externalId  String
+  score       Json
+  status      String    @default("PENDING")
+  resolvedBy  String?
+  resolvedAt  DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@unique([provider, externalId, placeId])
+  @@index([status])
+  @@map("cw_dedup_reviews")
+}
+
+model PlaceAuditLog {
+  id         String   @id @default(cuid())
+  placeId    String?
+  runId      String?
+  action     String
+  provider   String?
+  externalId String?
+  detail     Json?
+  actor      String?
+  createdAt  DateTime @default(now())
+
+  @@index([placeId])
+  @@index([createdAt])
+  @@map("cw_audit_log")
+}
+
+model CountryPlaceMeta {
+  id                String    @id @default(cuid())
+  placeId           String    @unique
+  runId             String
+  provider          String
+  externalId        String
+  discoveredAt      DateTime  @default(now())
+  geoConfidence     String
+  placeVerification String    @default("OSM_NAMED")
+  autoPublish       Boolean   @default(false)
+  mediaStatus       String    @default("PENDING")
+  mediaAttempts     Int       @default(0)
+  nextMediaAt       DateTime  @default(now())
+  mediaSource       String?
+  mediaVerifiedAt   DateTime?
+  imageCheckedAt    DateTime?
+  videoSearchedAt   DateTime?
+  wikimediaCommons  String?
+  wikidata          String?
+  publishedAt       DateTime?
+  flaggedAt         DateTime?
+  updatedAt         DateTime  @updatedAt
+
+  @@index([mediaStatus, nextMediaAt])
+  @@index([runId])
+  @@index([publishedAt])
+  @@map("cw_place_meta")
+}
+
+model ProviderQuota {
+  id            String    @id
+  provider      String
+  day           String
+  used          Int       @default(0)
+  lastRequestAt DateTime?
+  blockedUntil  DateTime?
+  updatedAt     DateTime  @updatedAt
+
+  @@map("cw_provider_quota")
+}
+
+model CountryWideLock {
+  key        String   @id
+  leaseUntil DateTime
+
+  @@map("cw_locks")
 }

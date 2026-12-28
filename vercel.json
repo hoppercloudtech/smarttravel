@@ -8,6 +8,7 @@
     { "path": "/api/cron/search-console-sync", "schedule": "0 7 * * *" },
     { "path": "/api/cron/youtube-videos", "schedule": "0 3 * * *" },
     { "path": "/api/cron/video-discovery", "schedule": "0 8 * * *" },
-    { "path": "/api/cron/video-maintenance", "schedule": "0 9 * * *" }
+    { "path": "/api/cron/video-maintenance", "schedule": "0 9 * * *" },
+    { "path": "/api/cron/country-wide", "schedule": "0 8 * * *" }
   ]
 }

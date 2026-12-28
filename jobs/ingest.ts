@@ -73,6 +73,13 @@ const overpassAdapter: PlaceSourceAdapter = {
 
 export const ADAPTERS: PlaceSourceAdapter[] = [overpassAdapter];
 
+// Great-circle distance in metres, used to stop same-name places in different locations being merged.
+function distM(lat1: number, lon1: number, lat2: number, lon2: number) {
+  const R = 6371000, r = Math.PI / 180;
+  const a = Math.sin(((lat2 - lat1) * r) / 2) ** 2 + Math.cos(lat1 * r) * Math.cos(lat2 * r) * Math.sin(((lon2 - lon1) * r) / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+
 function isSubstantiallyComplete(candidate: RawPlaceCandidate): boolean {
   return Boolean(candidate.name && candidate.countryName && (candidate.address || (candidate.latitude && candidate.longitude)));
 }
@@ -132,9 +139,19 @@ export async function runIngestionBatch(opts: {
           continue;
         }
 
-        const existing = await prisma.place.findFirst({
-          where: { OR: [{ sourceRef: candidate.sourceRef }, { name: candidate.name, countryId: country.id }] },
-        });
+        // Same provider id wins. A same-name match now also needs proximity (<=500 m) or an identical address,
+        // so two different "Cafe Javas" branches are no longer collapsed into one record.
+        let existing = await prisma.place.findFirst({ where: { sourceRef: candidate.sourceRef } });
+        if (!existing) {
+          const sameName = await prisma.place.findMany({ where: { name: candidate.name, countryId: country.id } });
+          existing =
+            sameName.find((p) => {
+              if (candidate.latitude != null && candidate.longitude != null && p.latitude != null && p.longitude != null) {
+                return distM(candidate.latitude, candidate.longitude, p.latitude, p.longitude) <= 500;
+              }
+              return !!candidate.address && !!p.address && candidate.address.trim().toLowerCase() === p.address.trim().toLowerCase();
+            }) ?? null;
+        }
 
         let city = null;
         if (candidate.cityName) {
@@ -158,19 +175,23 @@ export async function runIngestionBatch(opts: {
 
         const status = isSubstantiallyComplete(candidate) ? "PUBLISHED" : "NEEDS_REVIEW";
 
+        // Updates only fill BLANK fields, so admin edits and better existing data are never overwritten.
+        const isBlank = (v: unknown) => v == null || (typeof v === "string" && v.trim() === "") || (Array.isArray(v) && v.length === 0);
+        const fill = <T,>(current: unknown, next: T): T | undefined => (isBlank(current) ? next : undefined);
+
         const place = existing
           ? await prisma.place.update({
             where: { id: existing.id },
             data: {
-              district: candidate.district,
-              address: candidate.address,
-              latitude: candidate.latitude,
-              longitude: candidate.longitude,
-              website: candidate.website,
-              phone: candidate.phone,
-              email: candidate.email,
-              amenities: candidate.amenities ?? [],
-              description: candidate.description,
+              district: fill(existing.district, candidate.district),
+              address: fill(existing.address, candidate.address),
+              latitude: fill(existing.latitude, candidate.latitude),
+              longitude: fill(existing.longitude, candidate.longitude),
+              website: fill(existing.website, candidate.website),
+              phone: fill(existing.phone, candidate.phone),
+              email: fill(existing.email, candidate.email),
+              amenities: fill(existing.amenities, candidate.amenities ?? []),
+              description: fill(existing.description, candidate.description),
               refreshStatus: "QUEUED",
             },
           })
@@ -227,7 +248,8 @@ export async function runIngestionBatch(opts: {
                   height: uploaded.height,
                   order: existingMediaCount,
                   isHero: existingMediaCount === 0,
-                  license: commonsImage.license,
+                  // "wikimedia-" prefix makes the site's photo carousel show the required credit
+                  license: `wikimedia-${commonsImage.license.trim().toLowerCase().replace(/\s+/g, "-")}`,
                   sourceUrl: commonsImage.descriptionUrl,
                 },
               });
@@ -253,8 +275,6 @@ export async function runIngestionBatch(opts: {
             });
           }
         }
-
-        // 5. QUEUE AI — batched, one summary per place, never on a public request
 
         // 5. QUEUE AI — batched, one summary per place, never on a public request
         try {
